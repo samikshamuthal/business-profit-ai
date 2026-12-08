@@ -1,26 +1,23 @@
 
-import sqlite3
 from pathlib import Path
+import shutil
 import pandas as pd
+
+from database.postgres_manager import get_postgres_connection
 
 
 # ---------------- PROJECT PATHS ----------------
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-DB_PATH = BASE_DIR / "database" / "business_history.db"
-
 UPLOADS_DIR = BASE_DIR / "data" / "uploads"
-
 CLEANED_DIR = BASE_DIR / "data" / "cleaned"
 
 
 # ---------------- DATABASE CONNECTION ----------------
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return get_postgres_connection()
 
 
 # ---------------- CREATE TABLES ----------------
@@ -28,80 +25,61 @@ def get_connection():
 def create_tables():
 
     conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS uploaded_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            filename TEXT,
-            file_path TEXT,
-            upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+    try:
+        with conn.cursor() as cursor:
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS cleaning_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_id INTEGER,
-            user_id INTEGER NOT NULL,
-            missing_values INTEGER,
-            duplicate_rows INTEGER,
-            cleaned_file_path TEXT,
-            cleaning_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (file_id) REFERENCES uploaded_files(id)
-        )
-    """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS uploaded_files (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL
+                        REFERENCES users(id) ON DELETE CASCADE,
+                    filename TEXT,
+                    file_path TEXT,
+                    upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS prediction_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_id INTEGER,
-            user_id INTEGER NOT NULL,
-            predicted_profit REAL,
-            prediction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (file_id) REFERENCES uploaded_files(id)
-        )
-    """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS cleaning_history (
+                    id BIGSERIAL PRIMARY KEY,
+                    file_id BIGINT
+                        REFERENCES uploaded_files(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL
+                        REFERENCES users(id) ON DELETE CASCADE,
+                    missing_values INTEGER,
+                    duplicate_rows INTEGER,
+                    cleaned_file_path TEXT,
+                    cleaning_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-    conn.commit()
-    conn.close()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS prediction_history (
+                    id BIGSERIAL PRIMARY KEY,
+                    file_id BIGINT
+                        REFERENCES uploaded_files(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL
+                        REFERENCES users(id) ON DELETE CASCADE,
+                    predicted_profit DOUBLE PRECISION,
+                    prediction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
+        conn.commit()
 
-# ---------------- DATABASE MIGRATION ----------------
+    except Exception:
+        conn.rollback()
+        raise
 
-def migrate_database():
-
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    tables = [
-        "uploaded_files",
-        "cleaning_history",
-        "prediction_history"
-    ]
-
-    for table in tables:
-
-        cursor.execute(f"PRAGMA table_info({table})")
-        columns = [row[1] for row in cursor.fetchall()]
-
-        if "user_id" not in columns:
-
-            cursor.execute(
-                f"ALTER TABLE {table} ADD COLUMN user_id INTEGER"
-            )
-
-    conn.commit()
-    conn.close()
+    finally:
+        conn.close()
 
 
 # ---------------- INITIALIZE DATABASE ----------------
 
 def initialize_database():
-
     create_tables()
-    migrate_database()
 
 
 # ---------------- SAVE UPLOADED FILE ----------------
@@ -112,33 +90,39 @@ def save_uploaded_file(uploaded_file, user_id):
     user_folder.mkdir(parents=True, exist_ok=True)
 
     safe_filename = Path(uploaded_file.name).name
-
     file_path = user_folder / safe_filename
 
-    # Save file
     file_path.write_bytes(uploaded_file.getvalue())
 
     conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        """
-        INSERT INTO uploaded_files (
-            user_id,
-            filename,
-            file_path
-        )
-        VALUES (?, ?, ?)
-        """,
-        (user_id, safe_filename, str(file_path))
-    )
+    try:
+        with conn.cursor() as cursor:
 
-    file_id = cursor.lastrowid
+            cursor.execute(
+                """
+                INSERT INTO uploaded_files (
+                    user_id,
+                    filename,
+                    file_path
+                )
+                VALUES (%s, %s, %s)
+                RETURNING id
+                """,
+                (user_id, safe_filename, str(file_path))
+            )
 
-    conn.commit()
-    conn.close()
+            file_id = cursor.fetchone()[0]
 
-    return file_id
+        conn.commit()
+        return file_id
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
 
 
 # ---------------- SAVE CLEANING HISTORY ----------------
@@ -152,37 +136,47 @@ def save_cleaning_history(
 ):
 
     conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        """
-        INSERT INTO cleaning_history (
-            file_id,
-            user_id,
-            missing_values,
-            duplicate_rows,
-            cleaned_file_path
-        )
-        SELECT id, ?, ?, ?, ?
-        FROM uploaded_files
-        WHERE id = ? AND user_id = ?
-        """,
-        (
-            user_id,
-            missing_values,
-            duplicate_rows,
-            cleaned_file_path,
-            file_id,
-            user_id
-        )
-    )
+    try:
+        with conn.cursor() as cursor:
 
-    if cursor.rowcount == 0:
+            cursor.execute(
+                """
+                 INSERT INTO cleaning_history (
+                 file_id,
+                 user_id,
+                 missing_values,
+                 duplicate_rows,
+                 cleaned_file_path
+                 )
+                 SELECT id, %s, %s, %s, %s
+                 FROM uploaded_files
+                 WHERE id = %s AND user_id = %s
+                 """,
+                
+                (
+                    user_id,
+                    missing_values,
+                    duplicate_rows,
+                    cleaned_file_path,
+                    file_id,
+                    user_id
+                )
+            )
+
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    "File does not belong to this user."
+                )
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
         conn.close()
-        raise ValueError("File does not belong to this user.")
-
-    conn.commit()
-    conn.close()
 
 
 # ---------------- SAVE PREDICTION HISTORY ----------------
@@ -190,28 +184,37 @@ def save_cleaning_history(
 def save_prediction_history(file_id, predicted_profit, user_id):
 
     conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        """
-        INSERT INTO prediction_history (
-            file_id,
-            user_id,
-            predicted_profit
-        )
-        SELECT id, ?, ?
-        FROM uploaded_files
-        WHERE id = ? AND user_id = ?
-        """,
-        (user_id, predicted_profit, file_id, user_id)
-    )
+    try:
+        with conn.cursor() as cursor:
 
-    if cursor.rowcount == 0:
+            cursor.execute(
+                """
+                INSERT INTO prediction_history (
+                    file_id,
+                    user_id,
+                    predicted_profit
+                )
+                SELECT id, %s, %s
+                FROM uploaded_files
+                WHERE id = %s AND user_id = %s
+                """,
+                (user_id, predicted_profit, file_id, user_id)
+            )
+
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    "File does not belong to this user."
+                )
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
         conn.close()
-        raise ValueError("File does not belong to this user.")
-
-    conn.commit()
-    conn.close()
 
 
 # ---------------- GET PREDICTION HISTORY ----------------
@@ -220,22 +223,26 @@ def get_prediction_history(user_id):
 
     conn = get_connection()
 
-    query = """
-        SELECT
-            id,
-            file_id,
-            predicted_profit,
-            prediction_date
-        FROM prediction_history
-        WHERE user_id = ?
-        ORDER BY prediction_date DESC
-    """
+    try:
+        query = """
+            SELECT
+                id,
+                file_id,
+                predicted_profit,
+                prediction_date
+            FROM prediction_history
+            WHERE user_id = %s
+            ORDER BY prediction_date DESC
+        """
 
-    history = pd.read_sql_query(query, conn, params=(user_id,))
+        return pd.read_sql_query(
+            query,
+            conn,
+            params=(user_id,)
+        )
 
-    conn.close()
-
-    return history
+    finally:
+        conn.close()
 
 
 # ---------------- DASHBOARD STATISTICS ----------------
@@ -243,29 +250,32 @@ def get_prediction_history(user_id):
 def get_dashboard_stats(user_id):
 
     conn = get_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        "SELECT COUNT(*) FROM uploaded_files WHERE user_id = ?",
-        (user_id,)
-    )
-    total_uploads = cursor.fetchone()[0]
+    try:
+        with conn.cursor() as cursor:
 
-    cursor.execute(
-        "SELECT COUNT(*) FROM cleaning_history WHERE user_id = ?",
-        (user_id,)
-    )
-    total_cleanings = cursor.fetchone()[0]
+            cursor.execute(
+                "SELECT COUNT(*) FROM uploaded_files WHERE user_id = %s",
+                (user_id,)
+            )
+            total_uploads = cursor.fetchone()[0]
 
-    cursor.execute(
-        "SELECT COUNT(*) FROM prediction_history WHERE user_id = ?",
-        (user_id,)
-    )
-    total_predictions = cursor.fetchone()[0]
+            cursor.execute(
+                "SELECT COUNT(*) FROM cleaning_history WHERE user_id = %s",
+                (user_id,)
+            )
+            total_cleanings = cursor.fetchone()[0]
 
-    conn.close()
+            cursor.execute(
+                "SELECT COUNT(*) FROM prediction_history WHERE user_id = %s",
+                (user_id,)
+            )
+            total_predictions = cursor.fetchone()[0]
 
-    return total_uploads, total_cleanings, total_predictions
+        return total_uploads, total_cleanings, total_predictions
+
+    finally:
+        conn.close()
 
 
 # ---------------- COMPLETE ACTIVITY HISTORY ----------------
@@ -274,83 +284,83 @@ def get_activity_history(user_id):
 
     conn = get_connection()
 
-    query = """
-        SELECT
-            filename AS 'File Name',
-            'Uploaded' AS 'Activity',
-            'Dataset uploaded successfully' AS 'Details',
-            upload_date AS 'Date'
-        FROM uploaded_files
-        WHERE user_id = ?
+    try:
+        query = """
+            SELECT
+                filename AS "File Name",
+                'Uploaded' AS "Activity",
+                'Dataset uploaded successfully' AS "Details",
+                upload_date AS "Date"
+            FROM uploaded_files
+            WHERE user_id = %s
 
-        UNION ALL
+            UNION ALL
 
-        SELECT
-            u.filename,
-            'Cleaned',
-            'Dataset cleaned successfully',
-            c.cleaning_date
-        FROM cleaning_history c
-        JOIN uploaded_files u ON c.file_id = u.id
-        WHERE c.user_id = ? AND u.user_id = ?
+            SELECT
+                u.filename,
+                'Cleaned',
+                'Dataset cleaned successfully',
+                c.cleaning_date
+            FROM cleaning_history c
+            JOIN uploaded_files u ON c.file_id = u.id
+            WHERE c.user_id = %s AND u.user_id = %s
 
-        UNION ALL
+            UNION ALL
 
-        SELECT
-            u.filename,
-            'Prediction',
-            'Predicted Value: ' || p.predicted_profit,
-            p.prediction_date
-        FROM prediction_history p
-        JOIN uploaded_files u ON p.file_id = u.id
-        WHERE p.user_id = ? AND u.user_id = ?
+            SELECT
+                u.filename,
+                'Prediction',
+                CONCAT('Predicted Value: ', p.predicted_profit::TEXT),
+                p.prediction_date
+            FROM prediction_history p
+            JOIN uploaded_files u ON p.file_id = u.id
+            WHERE p.user_id = %s AND u.user_id = %s
 
-        ORDER BY 4 DESC
-    """
+            ORDER BY 4 DESC
+        """
 
-    history = pd.read_sql_query(
-        query,
-        conn,
-        params=(user_id, user_id, user_id, user_id, user_id)
-    )
+        return pd.read_sql_query(
+            query,
+            conn,
+            params=(
+                user_id,
+                user_id,
+                user_id,
+                user_id,
+                user_id
+            )
+        )
 
-    conn.close()
-
-    return history
-
+    finally:
+        conn.close()
 
 
 # ---------------- DELETE USER HISTORY ----------------
 
 def clear_all_history(user_id):
 
-    import shutil
-
     conn = get_connection()
-    cursor = conn.cursor()
 
     try:
-        # Delete only this user's prediction records
-        cursor.execute(
-            "DELETE FROM prediction_history WHERE user_id = ?",
-            (user_id,)
-        )
+        with conn.cursor() as cursor:
 
-        # Delete only this user's cleaning records
-        cursor.execute(
-            "DELETE FROM cleaning_history WHERE user_id = ?",
-            (user_id,)
-        )
+            cursor.execute(
+                "DELETE FROM prediction_history WHERE user_id = %s",
+                (user_id,)
+            )
 
-        # Delete only this user's uploaded-file records
-        cursor.execute(
-            "DELETE FROM uploaded_files WHERE user_id = ?",
-            (user_id,)
-        )
+            cursor.execute(
+                "DELETE FROM cleaning_history WHERE user_id = %s",
+                (user_id,)
+            )
+
+            cursor.execute(
+                "DELETE FROM uploaded_files WHERE user_id = %s",
+                (user_id,)
+            )
 
         conn.commit()
 
-        # Try to delete only this user's upload folder
         user_folder = UPLOADS_DIR / str(user_id)
 
         if user_folder.exists():
@@ -363,9 +373,7 @@ def clear_all_history(user_id):
         raise
 
     finally:
-        cursor.close()
         conn.close()
-
 
 
 # ---------------- CREATE DATABASE AUTOMATICALLY ----------------
@@ -374,4 +382,4 @@ if __name__ == "__main__":
 
     initialize_database()
 
-    print("Database initialized successfully!")
+    print("Neon database initialized successfully!")
