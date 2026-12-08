@@ -1,0 +1,14 @@
+streamlit
+pandas
+numpy
+plotly
+openpyxl
+pdfplumber
+scikit-learn
+statsmodels
+reportlab
+shap
+pytest
+psycopg2-binary
+python-dotenv
+bcrypt
